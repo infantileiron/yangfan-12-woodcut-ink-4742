@@ -34,6 +34,16 @@
 
 计算参数为 **单侧尾部比例**，取值 0.01 至 0.25，默认 0.1。在 `POST /api/runs` 的 JSON 中使用 `parameter` 字段传入。
 
+### 复测领样与抽查
+
+每班复测名额有限，`POST /api/runs/{run_id}/claims` 以一张分位定位单为候选池开一次领样会话。历史成对读数（原测与复测）由 `POST /api/pairs` 导入，字段为 `sample_id, paper, density, ink_mass, remeasure_density, remeasure_ink_mass`。服务用同纸面成对偏差自助抽样，模拟“重测某张”后重算所在批的两维分位中位数漂移，**估计该样张改变整批隔离决定的概率**（风险值）。风险高的样张优先入选。
+
+- 名额与抽查保留由会话参数 `quota`、`spot_reserve` 控制；`quota - spot_reserve` 张按风险入选，其余名额进入随机抽查池，任何未领样张均等概率被抽中。
+- 没有成对读数的纸种风险为 `null`，只能经随机抽查入选，仍可正常领样。
+- 领样在会话行锁与原子配额更新内完成：两人同时提交时同张只领一次、累计不超过名额，冲突方取得 409 并回滚重试。
+- `POST /api/claims/{session_id}/remeasure` 录入晚到复测。复测记录替代原测读数重算批次漂移与风险，剩余名额随即按新风险分配；已领样张的交接记录不受影响。
+- `GET /api/claims/{session_id}/handoff.csv` 下载交接单，`selection` 列标明每张是「按风险入选」还是「随机抽中」。
+
 ## 一次当班交接
 
 1. 08:10 印工导出松螺_藏书票试印墨层_2026-11-25.csv。
@@ -42,6 +52,7 @@
 4. 08:50 检查 SL-Z01 光密度为历史最低之外，SL-C01 同时保留为常规抽检。
 5. 09:02 拉取批漂移清单，竹纸批整体向低位移动，棉纸批维持试印。
 6. 09:15 复核员签发隔离批样张，由领印员复测两项读数。
+7. 09:30 按当班名额开复测领样：风险高的样张先领，保留抽查名额；晚到复测录入后余下名额按新风险再分配，交接单注明每张入选方式。
 
 ## 快速启动
 
@@ -77,6 +88,13 @@ API 使用 `http://127.0.0.1:19451`，接口定义为 `/openapi.json`。数据�
 | 查业务交接建议 | `GET /api/domain/proof-batch-drift/{run_id}` | 返回项目专用的工位、样本或处置摘要 |
 | 签审 | `POST /api/runs/{run_id}/review` | JSON 包含 `decision`、`samples`、`note` |
 | 下载交接单 | `GET /api/runs/{run_id}/handoff.csv` | 签发后可下载，包含选中样本与交接记录 |
+| 查看成对读数 | `GET /api/pairs` | 返回历史原测/复测版本与各纸面复测偏差汇总 |
+| 导入成对读数 | `POST /api/pairs` | JSON 包含 `name` 与 CSV 字符串 `csv` |
+| 开领样会话 | `POST /api/runs/{run_id}/claims` | JSON 包含 `pair_dataset_id`、`quota`、`spot_reserve`、`simulations`、`seed` |
+| 查看会话 | `GET /api/claims/{session_id}` | 返回名额、候选风险、已领样与批漂移 |
+| 提交领样 | `POST /api/claims/{session_id}/claim` | JSON 包含 `count`；并发下同张只领一次、不超额 |
+| 录入复测 | `POST /api/claims/{session_id}/remeasure` | JSON 包含 `sample_id`、`density`、`ink_mass`；替代原测重算 |
+| 下载领样交接单 | `GET /api/claims/{session_id}/handoff.csv` | 含入选方式（按风险入选 / 随机抽中）与复测状态 |
 | 查审计 | `GET /api/audit` | 最近 100 条业务变更 |
 
 可用 Python 标准库解析登录返回的 JWT：
@@ -91,7 +109,7 @@ curl -fsS "$API/api/datasets" -H "Authorization: Bearer $TOKEN"
 
 ## 开发与运行
 
-- `backend/src/business` 实现本项目的输入、算法和业务交接，主要模块为 `algorithm.py`, `demo.py`, `drift.py`, `handoff.py`, `percentiles.py`, `profile.py`, `proofs.py`, `routes.py`。
+- `backend/src/business` 实现本项目的输入、算法和业务交接，主要模块为 `algorithm.py`, `claims.py`, `drift.py`, `handoff.py`, `pair_demo.py`, `pairs.py`, `percentiles.py`, `profile.py`, `proofs.py`, `routes.py`。`claims.py` 负责复测风险估计与名额分配，`pairs.py` 读取历史成对读数。
 - `backend/src/routes`、`controllers`、`services` 处理 HTTP、数据版本、异步执行、签审、导出和审计。
 - `backend/src/models`、`schemas` 定义持久化和接口数据。角色 `analyst/reviewer/viewer`、任务状态 `queued/running/succeeded/failed`、决定 `approve/hold` 定义在 `backend/src/constants/workflow.py`，被路由、worker、请求模型和数据模型使用。
 - `backend/migrations/bootstrap.py` 初始化数据库表。修改代码后可执行 `docker compose up -d --build --wait` 重新装载。
